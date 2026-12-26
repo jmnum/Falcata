@@ -2368,6 +2368,11 @@ class DiverseEnsemble:
         self.oblique_prob_boosters_: List[Tuple[Booster, float]] = []
         self.l2_applied_: bool = False
         self.l2_oof_metric_: Optional[float] = None
+        # Strictly nested L2 gate diagnostics (issue #1054): pre-gate L1/L2
+        # predictions on each outer fold from fits excluding that fold.
+        self.l2_nested_l1_metric_: Optional[float] = None
+        self.l2_nested_l1_pred_: Optional[np.ndarray] = None
+        self.l2_nested_pred_: Optional[np.ndarray] = None
         self.l2_booster_: Optional[Booster] = None
         self.l1_strided_booster_: Optional[Booster] = None
         self._l2_surviving_indices: List[int] = []
@@ -6311,7 +6316,9 @@ class DiverseEnsemble:
                 self.time_limit_reached_ = True
             else:
                 t_l2 = time.perf_counter()
-                self._fit_l2_residual_stacker(X, y_arr, fids, base_params, raw_cat_indices, deadline=fit_deadline)
+                self._fit_l2_residual_stacker(
+                    X, y_arr, fids, base_params, raw_cat_indices, deadline=fit_deadline, alphas=alphas
+                )
                 l2_fit_s = time.perf_counter() - t_l2
 
         self.compressed_model_ = None
@@ -6376,6 +6383,346 @@ class DiverseEnsemble:
             parts.append(x_top.astype(np.float32, copy=False))
         return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
 
+    @staticmethod
+    def _slice_rows(X: Any, idx: np.ndarray) -> Any:
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            return X.iloc[idx]
+        if _is_scipy_spmatrix(X):
+            return X[idx]
+        return np.asarray(X)[idx]
+
+    @staticmethod
+    def _attach_ensemble_pools(ens: "DiverseEnsemble", bst: Booster) -> None:
+        na_blocks = int(getattr(ens, "na_summary_blocks_", 0))
+        if ens.oblique_pool_ is not None or na_blocks > 0:
+            bst.set_oblique_pool(
+                ens.oblique_pool_,
+                num_raw_features=ens._n_after_fp_features,
+                raw_col_indices=getattr(ens, "_oblique_raw_col_indices", None),
+                zero_terms=(ens.oblique_pool_ is not None and not ens.selected_uses_oblique_),
+                na_summary_blocks=na_blocks,
+                na_raw_limit=int(ens._n_raw_features or 0) if na_blocks > 0 else 0,
+            )
+        if ens.feature_pool_ is not None:
+            bst.set_feature_pool(ens.feature_pool_)
+        if ens.cat_ctr_pool_ is not None:
+            bst.set_cat_ctr_pool(ens.cat_ctr_pool_)
+
+    def _l2_top_cols(self, ens: "DiverseEnsemble", X: Any, cat_indices: Sequence[int]) -> List[int]:
+        gain_bst = ens.unified_booster_
+        if gain_bst is None:
+            gain_bst = ens.linear_booster_
+        if gain_bst is None and ens.log_target_boosters_:
+            gain_bst = ens.log_target_boosters_[0][0]
+        if gain_bst is None or ens._n_raw_features is None or ens._n_raw_features <= 0:
+            return []
+        gains = np.asarray(gain_bst.feature_importance(importance_type="gain"), dtype=np.float64)
+        cat_set = {int(c) for c in cat_indices}
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            for j in range(min(ens._n_raw_features, X.shape[1])):
+                if str(X.iloc[:, j].dtype) == "category":
+                    cat_set.add(j)
+        num_raw = [c for c in range(min(ens._n_raw_features, len(gains))) if c not in cat_set]
+        num_raw.sort(key=lambda c: (-float(gains[c]), c))
+        return num_raw[:12]
+
+    def _train_l2_fold_booster(
+        self,
+        *,
+        meta: np.ndarray,
+        y_vals: np.ndarray,
+        init: np.ndarray,
+        tr_idx: np.ndarray,
+        l2_params: Dict[str, Any],
+        seed: int,
+    ) -> Tuple[Booster, int]:
+        """Train one L2 residual booster, early-stopping on an inner 15% holdout of tr_idx."""
+        inner_rng = np.random.default_rng(seed)
+        if self.task == "binary":
+            pos_tr = tr_idx[y_vals[tr_idx] > 0.5]
+            neg_tr = tr_idx[y_vals[tr_idx] <= 0.5]
+            pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
+            neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
+            n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
+            n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
+            es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
+            fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
+        else:
+            perm = tr_idx[inner_rng.permutation(len(tr_idx))]
+            n_es = max(16, int(0.15 * len(perm)))
+            split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
+            es_idx = perm[:split_pt]
+            fit_idx = perm[split_pt:]
+        dtr = Dataset(
+            meta[fit_idx], label=y_vals[fit_idx], init_score=init[fit_idx], params=l2_params, free_raw_data=True
+        )
+        des = Dataset(
+            meta[es_idx],
+            label=y_vals[es_idx],
+            init_score=init[es_idx],
+            reference=dtr,
+            params=l2_params,
+            free_raw_data=True,
+        )
+        fold_params = dict(l2_params)
+        fold_params["seed"] = seed
+        bst = _train_booster(
+            fold_params,
+            dtr,
+            num_boost_round=150,
+            valid_sets=[des],
+            callbacks=[early_stopping(25, verbose=False)],
+        )
+        best_it = bst.best_iteration if bst.best_iteration > 0 else bst.current_iteration()
+        return bst, int(best_it)
+
+    def _clone_for_nested_gate(
+        self, base_params: Dict[str, Any], inner_nfold: int, time_limit: Optional[float]
+    ) -> "DiverseEnsemble":
+        return DiverseEnsemble(
+            task=self.task,
+            num_class=self.num_class,
+            specs=list(self.specs_input) if self.specs_input is not None else None,
+            preset=self.preset,
+            base_params=dict(base_params),
+            nfold=inner_nfold,
+            num_boost_round=self.num_boost_round,
+            early_stopping_rounds=self.early_stopping_rounds,
+            selector=self.selector,
+            include_oblique=self.include_oblique,
+            oblique_projections=self.oblique_projections,
+            oblique_density=self.oblique_density,
+            oblique_supervised_fraction=self.oblique_supervised_fraction,
+            oblique_ridge_lambda=self.oblique_ridge_lambda,
+            missing_summary=self.missing_summary,
+            include_linear_trees=self.include_linear_trees,
+            meta_learner="linear",
+            batch_mode=self.batch_mode,
+            device_type=self.device_type,
+            seed=self.seed,
+            compression=None,
+            imbalance=self.imbalance,
+            imbalance_threshold=self.imbalance_threshold,
+            tomek_max_pairs=self.tomek_max_pairs,
+            threshold_metric=self.threshold_metric,
+            threshold_beta=self.threshold_beta,
+            cat_ctr=self.cat_ctr,
+            cat_ctr_max_order=self.cat_ctr_max_order,
+            cat_ctr_max_pairs=self.cat_ctr_max_pairs,
+            cat_ctr_priors=self.cat_ctr_priors,
+            cat_ctr_nested=self.cat_ctr_nested,
+            cat_high_card_threshold=self.cat_high_card_threshold,
+            small_n_scaling=self.small_n_scaling,
+            auto_max_bin=self.auto_max_bin,
+            skewed_target=self.skewed_target,
+            promote_binary_cats=self.promote_binary_cats,
+            feature_interactions=self.feature_interactions,
+            groupby_aggs=self.groupby_aggs,
+            freq_encoding=self.freq_encoding,
+            row_stats=self.row_stats,
+            parse_datetimes=self.parse_datetimes,
+            sparse_svd=self.sparse_svd,
+            sparse_svd_rank=self.sparse_svd_rank,
+            cat_ctr_rsfc=self.cat_ctr_rsfc,
+            oblique_rank_gauss=self.oblique_rank_gauss,
+            n_repeats=1,
+            sparse_pruning=self.sparse_pruning,
+            sparse_missing_threshold=self.sparse_missing_threshold,
+            sparse_gain_threshold=self.sparse_gain_threshold,
+            sparse_min_oof_gain=self.sparse_min_oof_gain,
+            rff_kernel=self.rff_kernel,
+            rff_n_features=self.rff_n_features,
+            neural_tabular=self.neural_tabular,
+            neural_k=self.neural_k,
+            neural_hidden_dim=self.neural_hidden_dim,
+            neural_max_epochs=self.neural_max_epochs,
+            multiclass_temperature=self.multiclass_temperature,
+            successive_halving=self.successive_halving,
+            stage1_nfold=self.stage1_nfold,
+            stage1_rounds=self.stage1_rounds,
+            stage1_early_stopping=self.stage1_early_stopping,
+            stage2_top_k=self.stage2_top_k,
+            time_limit=time_limit,
+            include_sparse_oblique=self.include_sparse_oblique,
+        )
+
+    def _inner_family_margins(
+        self, inner: "DiverseEnsemble", X_va: Any, sig_scale: float
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float]]:
+        """(fam_oof_tr, fam_va, weights, intercept) for inner surviving families.
+
+        fam_oof_tr comes from the inner ensemble's own OOF matrix (rows outside
+        the outer fold); fam_va is predicted by inner fold boosters merged per
+        family, so no outer-fold label can influence either matrix.
+        """
+        res = inner.selection_
+        if res is None or inner.oof_raw_ is None or res.prediction_space != "raw":
+            return None
+        surv = [i for i in range(len(inner.specs_)) if float(res.weights[i]) > 0.0]
+        if len(surv) < 1:
+            return None
+        weights = np.asarray([float(res.weights[i]) for i in surv], dtype=np.float64)
+        oof_scaled = inner.oof_raw_ * sig_scale if sig_scale != 1.0 else inner.oof_raw_
+        fam_tr = np.array(oof_scaled[:, surv], dtype=np.float64, copy=True)
+
+        lin_clip: Optional[Tuple[float, float]] = None
+        if self.task == "regression" and inner.y_train_ is not None and inner.y_train_.size > 0:
+            y_fin = inner.y_train_[np.isfinite(inner.y_train_)]
+            if y_fin.size > 0:
+                y_lo, y_hi = float(np.min(y_fin)), float(np.max(y_fin))
+                if y_hi > y_lo:
+                    lin_clip = (y_lo - 0.5 * (y_hi - y_lo), y_hi + 0.5 * (y_hi - y_lo))
+        if lin_clip is not None:
+            for pos, idx in enumerate(surv):
+                sp_i = inner.specs_[idx]
+                if sp_i.target_transform is None and _is_linear_spec(sp_i, inner.base_params):
+                    fam_tr[:, pos] = np.clip(fam_tr[:, pos], lin_clip[0], lin_clip[1])
+
+        n_va = int(X_va.shape[0]) if hasattr(X_va, "shape") else len(X_va)
+        fam_va = np.zeros((n_va, len(surv)), dtype=np.float64)
+        rff_idx = getattr(inner, "_rff_spec_idx_", None)
+        nt_zoo_map = inner._get_neural_zoo_map()
+        for pos, idx in enumerate(surv):
+            if rff_idx is not None and idx == rff_idx:
+                rff_m = getattr(inner, "rff_model_", None)
+                rff_cols = getattr(inner, "_rff_num_cols", None)
+                if rff_m is None or rff_cols is None:
+                    return None
+                X_rff = _extract_numeric_for_rff(
+                    X_va,
+                    rff_cols,
+                    getattr(inner, "_promoted_binary_cat_vocabs", None),
+                    num_positions=getattr(inner, "_rff_num_positions", None),
+                )
+                fam_va[:, pos] = np.asarray(rff_m.predict(X_rff, raw_score=True), dtype=np.float64).ravel()
+                continue
+            if idx in nt_zoo_map:
+                X_num, X_cat = _extract_neural_inputs(
+                    X_va,
+                    getattr(inner, "_neural_num_cols", ()),
+                    getattr(inner, "_neural_cat_cols", ()),
+                    getattr(inner, "_promoted_binary_cat_vocabs", None),
+                    getattr(inner, "_neural_cat_vocabs", None),
+                    num_positions=getattr(inner, "_neural_num_positions", None),
+                    cat_positions=getattr(inner, "_neural_cat_positions", None),
+                )
+                fam_va[:, pos] = _predict_neural_models(nt_zoo_map[idx], X_num, X_cat, raw_score=True, num_threads=None)
+                continue
+            folds_b = inner.family_boosters_[idx] if idx < len(inner.family_boosters_) else []
+            if not folds_b:
+                return None
+            sp_i = inner.specs_[idx]
+            if sp_i.target_transform == "log1p":
+                raw_ltp = inner._log_target_params[idx]
+                rep_params: List[Tuple[float, float, float]] = (
+                    list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
+                )
+                acc = np.zeros(n_va, dtype=np.float64)
+                if len(rep_params) > 1 and len(folds_b) % len(rep_params) == 0:
+                    k_per = len(folds_b) // len(rep_params)
+                    groups = [(folds_b[r * k_per : (r + 1) * k_per], rep_params[r]) for r in range(len(rep_params))]
+                else:
+                    groups = [(folds_b, rep_params[0])]
+                for rb, (smear_r, z_lo_r, z_hi_r) in groups:
+                    lm = merge_boosters(
+                        rb, weights=[1.0 / len(rb)] * len(rb), use_best_iteration=True, strided_members=False
+                    )
+                    self._attach_ensemble_pools(inner, lm)
+                    z_hat = np.asarray(lm.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+                    acc += (np.exp(np.clip(z_hat, z_lo_r, z_hi_r)) * smear_r - 1.0) / len(groups)
+                fam_va[:, pos] = acc
+                continue
+            fam_b = merge_boosters(
+                folds_b, weights=[1.0 / len(folds_b)] * len(folds_b), use_best_iteration=True, strided_members=False
+            )
+            self._attach_ensemble_pools(inner, fam_b)
+            margin = np.asarray(fam_b.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+            if lin_clip is not None and _is_linear_spec(sp_i, inner.base_params):
+                margin = np.clip(margin, lin_clip[0], lin_clip[1])
+            fam_va[:, pos] = margin * sig_scale if sig_scale != 1.0 else margin
+        return fam_tr, fam_va, weights, float(res.intercept)
+
+    def _nested_l2_gate(  # noqa: PLR0911
+        self,
+        *,
+        X: Any,
+        y_arr: np.ndarray,
+        fold_ids: np.ndarray,
+        base_params: Dict[str, Any],
+        cat_indices: Sequence[int],
+        l2_params: Dict[str, Any],
+        sig_scale: float,
+        alphas: Optional[Sequence[float]],
+        deadline: Optional[float],
+    ) -> Optional[Tuple[float, float, np.ndarray, np.ndarray]]:
+        """Strictly nested L1-vs-L2 evaluation for the residual-stacker gate (#1054).
+
+        For each outer fold F, a full inner ensemble (families, supervised
+        transforms, selector weights, gain-ranked columns) is refit on non-F
+        rows only, an L2 residual booster is trained on the inner OOF meta
+        matrix, and both L1 and L2 predict F. Changing only F labels cannot
+        change the pre-gate predictions on F. Cost: one extra inner ensemble
+        fit per outer fold. Returns (l1_loss, l2_loss, z_l1, z_l2) over all
+        rows, or None when nested evaluation is not possible (nfold < 3,
+        deadline exceeded, or an inner fit cannot produce raw margins).
+        """
+        if self.nfold_ < 3:
+            return None
+        n_rows = int(y_arr.shape[0])
+        z_l1_nested = np.zeros(n_rows, dtype=np.float64)
+        z_l2_nested = np.zeros(n_rows, dtype=np.float64)
+        for k in range(self.nfold_):
+            if deadline is not None and time.perf_counter() >= deadline:
+                self.time_limit_reached_ = True
+                return None
+            tr_idx = np.flatnonzero(fold_ids != k)
+            va_idx = np.flatnonzero(fold_ids == k)
+            if tr_idx.size == 0 or va_idx.size == 0:
+                return None
+            inner_folds_raw = np.asarray(fold_ids[tr_idx])
+            _, inner_fids = np.unique(inner_folds_raw, return_inverse=True)
+            inner_nfold = int(inner_fids.max()) + 1
+            if inner_nfold < 2:
+                return None
+            inner_time_limit: Optional[float] = None
+            if deadline is not None:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    self.time_limit_reached_ = True
+                    return None
+                inner_time_limit = max(1.0, remaining / max(1, self.nfold_ - k))
+            inner = self._clone_for_nested_gate(base_params, inner_nfold, inner_time_limit)
+            X_tr = self._slice_rows(X, tr_idx)
+            X_va = self._slice_rows(X, va_idx)
+            inner.fit(X_tr, y_arr[tr_idx], fold_ids=inner_fids.astype(np.int64), alphas=alphas)
+            margins = self._inner_family_margins(inner, X_va, sig_scale)
+            if margins is None:
+                return None
+            fam_tr, fam_va, w_inner, intercept_inner = margins
+            z_tr = fam_tr @ w_inner + intercept_inner
+            z_va = fam_va @ w_inner + intercept_inner
+            top_cols_inner = self._l2_top_cols(inner, X_tr, cat_indices)
+            meta_tr = self._assemble_l2_matrix(z_tr, fam_tr, self._extract_l2_raw_cols(X_tr, top_cols_inner))
+            meta_va = self._assemble_l2_matrix(z_va, fam_va, self._extract_l2_raw_cols(X_va, top_cols_inner))
+            init_tr = z_tr / sig_scale if sig_scale != 1.0 else z_tr
+            bst_k, best_it = self._train_l2_fold_booster(
+                meta=meta_tr,
+                y_vals=np.asarray(y_arr[tr_idx], dtype=np.float64),
+                init=np.asarray(init_tr, dtype=np.float64),
+                tr_idx=np.arange(tr_idx.size),
+                l2_params=l2_params,
+                seed=self.seed + 7919 + k * 97,
+            )
+            delta_va = np.asarray(
+                bst_k.predict(meta_va, raw_score=True, num_iteration=best_it), dtype=np.float64
+            ).ravel()
+            z_l1_nested[va_idx] = z_va
+            z_l2_nested[va_idx] = z_va + delta_va * sig_scale
+        assert self.y_train_ is not None
+        l1_loss = _eval_oof_loss(z_l1_nested, self.y_train_, task=self.task, space="raw")
+        l2_loss = _eval_oof_loss(z_l2_nested, self.y_train_, task=self.task, space="raw")
+        return float(l1_loss), float(l2_loss), z_l1_nested, z_l2_nested
+
     def _fit_l2_residual_stacker(
         self,
         X: Any,
@@ -6384,6 +6731,7 @@ class DiverseEnsemble:
         base_params: Dict[str, Any],
         cat_indices: Sequence[int],
         deadline: Optional[float] = None,
+        alphas: Optional[Sequence[float]] = None,
     ) -> None:
         assert self.selection_ is not None
         assert self.oof_raw_ is not None
@@ -6468,59 +6816,29 @@ class DiverseEnsemble:
         if self.task == "binary" and sig_scale != 1.0:
             l2_params["sigmoid"] = sig_scale
 
-        l2_oof_delta = np.zeros(n_rows, dtype=np.float64)
-        l2_boosters: List[Booster] = []
-        for k in range(self.nfold_):
-            if deadline is not None and time.perf_counter() >= deadline:
-                self.time_limit_reached_ = True
-                return
-            tr_idx = np.flatnonzero(fold_ids != k)
-            va = fold_ids == k
-            # Early-stop on an inner 15% holdout of tr_idx (stratified for binary) so outer fold va stays untouched.
-            inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
-            if self.task == "binary":
-                pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
-                neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
-                pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
-                neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
-                n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
-                n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
-                es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
-                fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
-            else:
-                perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                n_es = max(16, int(0.15 * len(perm)))
-                split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
-                es_idx = perm[:split_pt]
-                fit_idx = perm[split_pt:]
-            dtr = Dataset(
-                m_oof[fit_idx], label=y_arr[fit_idx], init_score=l1_init[fit_idx], params=l2_params, free_raw_data=True
-            )
-            des = Dataset(
-                m_oof[es_idx],
-                label=y_arr[es_idx],
-                init_score=l1_init[es_idx],
-                reference=dtr,
-                params=l2_params,
-                free_raw_data=True,
-            )
-            fold_params = dict(l2_params)
-            fold_params["seed"] = self.seed + 7919 + k * 97
-            bst_k = _train_booster(
-                fold_params,
-                dtr,
-                num_boost_round=150,
-                valid_sets=[des],
-                callbacks=[early_stopping(25, verbose=False)],
-            )
-            best_it = bst_k.best_iteration if bst_k.best_iteration > 0 else bst_k.current_iteration()
-            l2_oof_delta[va] = np.asarray(
-                bst_k.predict(m_oof[va], raw_score=True, num_iteration=best_it), dtype=np.float64
-            )
-            l2_boosters.append(bst_k)
-
-        z_l2 = z_l1 + l2_oof_delta * sig_scale
-        l2_loss = _eval_oof_loss(z_l2, self.y_train_, task=self.task, space="raw")
+        # Gate decision from strictly nested evaluation (#1054): the L1 blend
+        # above is fitted on all OOF rows, so comparing against it would let
+        # each scored fold's labels influence the acceptance check. The nested
+        # gate refits everything per outer fold on non-fold rows only and
+        # compares L1 vs L2 on identical outer rows. The deployment stacker
+        # below is refit separately on all rows once the gate accepts.
+        nested = self._nested_l2_gate(
+            X=X,
+            y_arr=y_arr,
+            fold_ids=fold_ids,
+            base_params=base_params,
+            cat_indices=cat_indices,
+            l2_params=l2_params,
+            sig_scale=sig_scale,
+            alphas=alphas,
+            deadline=deadline,
+        )
+        if nested is None:
+            return
+        l1_loss, l2_loss, z_l1_nested, z_l2_nested = nested
+        self.l2_nested_l1_metric_ = float(l1_loss)
+        self.l2_nested_l1_pred_ = z_l1_nested
+        self.l2_nested_pred_ = z_l2_nested
         self.l2_oof_metric_ = float(l2_loss)
 
         rel_improve = (l1_loss - l2_loss) / max(abs(l1_loss), 1e-12)
@@ -6528,27 +6846,33 @@ class DiverseEnsemble:
         if not (np.isfinite(l2_loss) and l2_loss < l1_loss and rel_improve >= min_rel):
             return
 
+        l2_boosters: List[Booster] = []
+        for k in range(self.nfold_):
+            if deadline is not None and time.perf_counter() >= deadline:
+                self.time_limit_reached_ = True
+                return
+            tr_idx = np.flatnonzero(fold_ids != k)
+            bst_k, _best_it = self._train_l2_fold_booster(
+                meta=m_oof,
+                y_vals=np.asarray(y_arr, dtype=np.float64),
+                init=np.asarray(l1_init, dtype=np.float64),
+                tr_idx=tr_idx,
+                l2_params=l2_params,
+                seed=self.seed + 7919 + k * 97,
+            )
+            l2_boosters.append(bst_k)
+
+        # Threshold tuning uses the nested (leak-free) L2 predictions.
+        z_l2 = z_l2_nested
+
         # Compile surviving L1 families: pure-tree families pack into ONE strided multi-output
         # native Booster; optional surviving linear_tree / log1p / RFF / TabM-mini members are
         # stored alongside it so hybrid L1 + L2 residual stacking works seamlessly on preset="max".
         rff_idx = getattr(self, "_rff_spec_idx_", None)
         nt_zoo_map = self._get_neural_zoo_map()
-        na_blocks = int(getattr(self, "na_summary_blocks_", 0))
 
         def _attach_l2_pools(bst: Booster) -> None:
-            if self.oblique_pool_ is not None or na_blocks > 0:
-                bst.set_oblique_pool(
-                    self.oblique_pool_,
-                    num_raw_features=self._n_after_fp_features,
-                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                    zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
-                    na_summary_blocks=na_blocks,
-                    na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
-                )
-            if self.feature_pool_ is not None:
-                bst.set_feature_pool(self.feature_pool_)
-            if self.cat_ctr_pool_ is not None:
-                bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+            self._attach_ensemble_pools(self, bst)
 
         fam_merged_list: List[Booster] = []
         tree_positions: List[int] = []
@@ -6728,6 +7052,9 @@ class DiverseEnsemble:
         self.oblique_prob_boosters_ = []
         self.l2_applied_ = False
         self.l2_oof_metric_ = None
+        self.l2_nested_l1_metric_ = None
+        self.l2_nested_l1_pred_ = None
+        self.l2_nested_pred_ = None
         self.l2_booster_ = None
         self.l1_strided_booster_ = None
         self._l2_surviving_indices = []

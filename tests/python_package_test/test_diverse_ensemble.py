@@ -2108,6 +2108,42 @@ def test_diverse_ensemble_l2_residual_stacker_parity_and_pickle(device_type):
     np.testing.assert_allclose(bst.predict(X_te), p_full, rtol=1e-5, atol=1e-5)
 
 
+def test_l2_residual_stacker_gate_is_strictly_nested():
+    """#1054: changing only fold-0 labels must not change pre-gate L1/L2 predictions on fold 0."""
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(900, 6)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] ** 2 + rng.normal(size=len(X))).astype(np.float32)
+    fold_ids = np.arange(len(X)) % 3
+    specs = [flc.ModelSpec(name=str(d), params={"max_depth": d, "num_leaves": 2**d}) for d in (2, 4)]
+
+    def run(labels):
+        return flc.DiverseEnsemble(
+            task="regression",
+            specs=specs,
+            nfold=3,
+            num_boost_round=30,
+            early_stopping_rounds=0,
+            meta_learner="gbdt_residual",
+            selector="nn_ridge",
+            device_type="cpu",
+            seed=11,
+        ).fit(X, labels, fold_ids=fold_ids)
+
+    base = run(y)
+    perturbed = run(y + 0.5 * (fold_ids == 0))
+    assert base.l2_nested_l1_pred_ is not None
+    assert base.l2_nested_pred_ is not None
+    assert perturbed.l2_nested_l1_pred_ is not None
+    assert perturbed.l2_nested_pred_ is not None
+    fold0 = fold_ids == 0
+    np.testing.assert_allclose(
+        base.l2_nested_l1_pred_[fold0], perturbed.l2_nested_l1_pred_[fold0], rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_allclose(base.l2_nested_pred_[fold0], perturbed.l2_nested_pred_[fold0], rtol=0.0, atol=1e-12)
+    assert base.l2_nested_l1_metric_ is not None
+    assert base.l2_oof_metric_ is not None
+
+
 def test_nn_logistic_collinear_active_set_cholesky_parity():
     """Verify Cholesky + BB-SPG + active-set nn_logistic matches exact convex optimum on collinear imbalanced logits."""
     rng = np.random.default_rng(77)
